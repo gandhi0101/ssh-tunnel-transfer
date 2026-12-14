@@ -1361,11 +1361,10 @@ class DeployWizard(tk.Tk):
     def _rsync_project(self, data, config, logger, progress):
         if shutil.which("rsync") is None:
             raise RuntimeError("No se encontró rsync. Instálalo o desactiva la opción rsync.")
-        key = self.form.target_key.get().strip()
-        if self.form.connection_mode.get() == "agent":
-            key = self.form.agent_key.get().strip() or key
-        if not key:
-            raise RuntimeError("rsync requiere una llave SSH configurada para el agente o el destino.")
+        target_key = self.form.target_key.get().strip()
+        agent_key = self.form.agent_key.get().strip()
+        if not target_key or (self.form.connection_mode.get() == "agent" and not agent_key):
+            raise RuntimeError("rsync requiere una llave SSH para el destino y, si usas agente, otra para el salto.")
         source = str(Path(data["source"]).resolve()) + os.sep
         target = "deploy-target:" + data["remote_dir"].rstrip("/") + "/"
         command = ["rsync", "-az", "--human-readable", "--info=progress2", "-e", "ssh -F " + config, source, target]
