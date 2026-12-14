@@ -199,6 +199,7 @@ class DeploymentForm(ttk.Frame):
         self.agent_key = tk.StringVar(self)
         self.make_backup = tk.BooleanVar(self, value=True)
         self.run_migrations = tk.BooleanVar(self, value=False)
+        self.use_rsync = tk.BooleanVar(self, value=False)
 
         self.columnconfigure(0, weight=1)
         self.rowconfigure(0, weight=1)
@@ -282,6 +283,7 @@ class DeploymentForm(ttk.Frame):
         ttk.Label(opciones, text="Opciones de envío", style="Section.TLabel").pack(anchor="w", pady=(0, 6))
         ttk.Checkbutton(opciones, text="Crear respaldo remoto antes de copiar", variable=self.make_backup).pack(anchor="w")
         ttk.Checkbutton(opciones, text="Revisar migraciones después de copiar", variable=self.run_migrations).pack(anchor="w", pady=(4, 0))
+        ttk.Checkbutton(opciones, text="Usar rsync (requiere llave SSH)", variable=self.use_rsync).pack(anchor="w", pady=(4, 0))
 
     def _version_changed(self, _event=None):
         proyecto = PROJECTS.get(self.version.get())
@@ -1356,6 +1358,22 @@ class DeployWizard(tk.Tk):
                     client.close()
         self._start_worker("Vista previa", work)
 
+    def _rsync_project(self, data, config, logger, progress):
+        if shutil.which("rsync") is None:
+            raise RuntimeError("No se encontró rsync. Instálalo o desactiva la opción rsync.")
+        key = self.form.target_key.get().strip()
+        if self.form.connection_mode.get() == "agent":
+            key = self.form.agent_key.get().strip() or key
+        if not key:
+            raise RuntimeError("rsync requiere una llave SSH configurada para el agente o el destino.")
+        source = str(Path(data["source"]).resolve()) + os.sep
+        target = "deploy-target:" + data["remote_dir"].rstrip("/") + "/"
+        command = ["rsync", "-az", "--human-readable", "--info=progress2", "-e", "ssh -F " + config, source, target]
+        logger("Sincronizando con rsync…")
+        progress(10, "Ejecutando rsync…")
+        self._execute(command, self._environment(), logger)
+        progress(100, "Sincronización rsync terminada.")
+
     def _deploy(self):
         try:
             data = self._validate()
@@ -1366,6 +1384,7 @@ class DeployWizard(tk.Tk):
         backup = data["remote_dir"] + ".respaldo." + stamp
         create_backup = self.form.make_backup.get()
         migrations = self.form.run_migrations.get()
+        use_rsync = self.form.use_rsync.get()
         connection = "Por agente SSH" if self.form.connection_mode.get() == "agent" else "Directa"
         resumen = (
             ("Versión", data["version"]),
@@ -1374,12 +1393,18 @@ class DeployWizard(tk.Tk):
             ("Conexión", connection),
             ("Respaldo si hay cambios", backup if create_backup else "Desactivado"),
             ("Migraciones", "Revisar después de copiar" if migrations else "Omitir revisión"),
+            ("Método", "rsync" if use_rsync else "SFTP"),
         )
         if not DeploymentConfirmation(self, resumen).result:
             return
 
         def work(current, config, logger, confirm, ask_secret, progress):
             remote = current["remote_dir"]
+            if use_rsync:
+                if migrations:
+                    raise RuntimeError("rsync no se puede combinar con la revisión automática de migraciones; desactiva una de las dos opciones.")
+                self._rsync_project(current, config, logger, progress)
+                return
             logger("Comparando archivos del proyecto contra la estación por SFTP…")
             progress(0, "Conectando por SFTP…")
             sftp, clients = self._connect_sftp(current, ask_secret, logger)
