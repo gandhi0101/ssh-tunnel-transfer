@@ -1400,10 +1400,27 @@ class DeployWizard(tk.Tk):
         def work(current, config, logger, confirm, ask_secret, progress):
             remote = current["remote_dir"]
             if use_rsync:
+                motivo = None
                 if migrations:
-                    raise RuntimeError("rsync no se puede combinar con la revisión automática de migraciones; desactiva una de las dos opciones.")
-                self._rsync_project(current, config, logger, progress)
-                return
+                    motivo = "rsync no se puede combinar con la revisión automática de migraciones."
+                elif shutil.which("rsync") is None:
+                    motivo = "rsync no está instalado o no se encuentra en PATH."
+                elif not self.form.target_key.get().strip() or (self.form.connection_mode.get() == "agent" and not self.form.agent_key.get().strip()):
+                    motivo = "rsync requiere una llave SSH para el destino y, si usas agente, otra para el salto."
+                if motivo:
+                    pregunta = motivo + "\n\n¿Continuar con la comparación y transferencia SFTP normal?"
+                    if not confirm(pregunta):
+                        raise RuntimeError(motivo)
+                    logger(motivo + " Se continuará con SFTP.")
+                else:
+                    try:
+                        self._rsync_project(current, config, logger, progress)
+                        return
+                    except Exception as error:
+                        pregunta = "rsync no pudo completar la transferencia.\n\nDetalle: {0}\n\n¿Continuar con SFTP normal?".format(error)
+                        if not confirm(pregunta):
+                            raise
+                        logger("rsync falló; se continuará con SFTP.")
             logger("Comparando archivos del proyecto contra la estación por SFTP…")
             progress(0, "Conectando por SFTP…")
             sftp, clients = self._connect_sftp(current, ask_secret, logger)
