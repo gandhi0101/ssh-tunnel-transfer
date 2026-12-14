@@ -186,8 +186,8 @@ def campo(espacio, etiqueta, variable, fila, columna=0, ancho=1, margen=(0, 0)):
 class DeploymentForm(ttk.Frame):
     def __init__(self, parent):
         super().__init__(parent, style="Panel.TFrame")
-        self.version = tk.StringVar(self, value="PHP 5.4")
-        self.source = tk.StringVar(self, value=str(PROJECTS["PHP 5.4"]))
+        self.version = tk.StringVar(self, value="Otra carpeta")
+        self.source = tk.StringVar(self, value="")
         self.connection_mode = tk.StringVar(self, value="direct")
         self.host = tk.StringVar(self, value="192.168.100.220")
         self.user = tk.StringVar(self, value="user")
