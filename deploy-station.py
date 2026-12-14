@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Generic SSH tunnel and project transfer wizard."""
+"""Generic SSH tunnel and project transfer wizard.
+
+Transfers use SFTP by default, with optional rsync and automatic SFTP fallback.
+"""
 
 import os
 import queue
