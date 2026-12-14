@@ -287,7 +287,7 @@ class DeploymentForm(ttk.Frame):
 
     def _version_changed(self, _event=None):
         proyecto = PROJECTS.get(self.version.get())
-        if proyecto is not None and not self.source.get().strip():
+        if proyecto is not None:
             self.source.set(str(proyecto))
         # La versión solo propone una carpeta; el usuario debe poder
         # modificarla o elegir otra aunque haya seleccionado PHP 5.4/7.4.
