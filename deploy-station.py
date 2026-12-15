@@ -1,8 +1,5 @@
 #!/usr/bin/env python3
-"""Generic SSH tunnel and project transfer wizard.
-
-Transfers use SFTP by default, with optional rsync and automatic SFTP fallback.
-"""
+"""Generic SSH tunnel and project transfer wizard."""
 
 import os
 import queue
@@ -192,13 +189,13 @@ class DeploymentForm(ttk.Frame):
         self.version = tk.StringVar(self, value="Otra carpeta")
         self.source = tk.StringVar(self, value="")
         self.connection_mode = tk.StringVar(self, value="direct")
-        self.host = tk.StringVar(self, value="192.168.100.220")
-        self.user = tk.StringVar(self, value="user")
-        self.remote_dir = tk.StringVar(self, value="/var/www/html")
+        self.host = tk.StringVar(self)
+        self.user = tk.StringVar(self)
+        self.remote_dir = tk.StringVar(self)
         self.target_key = tk.StringVar(self)
-        self.agent_host = tk.StringVar(self, value="127.0.0.1")
-        self.agent_port = tk.StringVar(self, value="8222")
-        self.agent_user = tk.StringVar(self, value="agente")
+        self.agent_host = tk.StringVar(self)
+        self.agent_port = tk.StringVar(self)
+        self.agent_user = tk.StringVar(self)
         self.agent_key = tk.StringVar(self)
         self.make_backup = tk.BooleanVar(self, value=True)
         self.run_migrations = tk.BooleanVar(self, value=False)
@@ -312,16 +309,8 @@ class DeploymentForm(ttk.Frame):
     def _mode_changed(self):
         if self.connection_mode.get() == "agent":
             self.agent_frame.grid()
-            if self.host.get() == "192.168.100.220":
-                self.host.set("192.168.1.220")
-            if self.user.get() == "user":
-                self.user.set("root")
         else:
             self.agent_frame.grid_remove()
-            if self.host.get() == "192.168.1.220":
-                self.host.set("192.168.100.220")
-            if self.user.get() == "root":
-                self.user.set("user")
 
     def _ajustar_desplazamiento(self, evento):
         if evento.widget is self.canvas:
@@ -375,17 +364,13 @@ class TunnelPanel(ttk.Frame):
     def __init__(self, parent, iniciar, detener, abrir):
         super().__init__(parent, style="Panel.TFrame", padding=(18, 13, 18, 16))
         self.columnconfigure(0, weight=1)
-        self.host = tk.StringVar(self, value="127.0.0.1")
-        self.ports = tk.StringVar(self, value="80:18080,443:18443,5432:15432,8000:18000,8020:18020")
+        self.host = tk.StringVar(self)
+        self.ports = tk.StringVar(self)
         ttk.Label(self, text="Servicios de la estación", style="Section.TLabel").grid(row=0, column=0, sticky="w")
-        ttk.Label(
-            self, text="Accede a puertos de la estación desde esta computadora.",
-            style="Hint.TLabel", wraplength=355,
-        ).grid(row=1, column=0, sticky="w", pady=(4, 8))
         campo(self, "Host visto desde la estación", self.host, 2)
         campo(self, "Puertos remoto:local", self.ports, 4)
         ttk.Label(
-            self, text="Por ejemplo, 80:18080 abre el puerto web remoto en http://127.0.0.1:18080.",
+            self, text="Separa los pares de puertos con comas.",
             style="Hint.TLabel", wraplength=355,
         ).grid(row=6, column=0, sticky="w", pady=(6, 14))
         ttk.Separator(self).grid(row=7, column=0, sticky="ew", pady=(0, 12))
@@ -691,6 +676,7 @@ class DeployWizard(tk.Tk):
         self.after(100, self._poll_events)
         self.protocol("WM_DELETE_WINDOW", self._close)
 
+
     def _build_ui(self):
         fuente_fija = configurar_estilos(self)
         self.columnconfigure(0, weight=1)
@@ -711,6 +697,24 @@ class DeployWizard(tk.Tk):
         self.tunnel = TunnelPanel(pestanas, self._start_tunnel, self._stop_tunnel, self._open_tunnel_page)
         pestanas.add(self.form, text="Despliegue")
         pestanas.add(self.tunnel, text="Túnel SSH")
+        import runpy
+        client = Path(__file__).resolve().with_name("backup_client.py")
+        self.tabs = pestanas
+        self.backups = None
+        if client.is_file():
+            module = runpy.run_path(str(client))
+            panel = module["BackupPanel"]
+            fields = {k:getattr(self.form,k) for k in (
+                "connection_mode","host","user","remote_dir","target_key",
+                "agent_host","agent_port","agent_user","agent_key")}
+            fields.update(tunnel_host=self.tunnel.host, tunnel_ports=self.tunnel.ports)
+            self.profiles = module["Profiles"](
+                marco_config, fields, module["CONFIG"].with_name("ssh-profiles.json"),
+                self.form._mode_changed, lambda: self.busy or self.tunnel_process is not None)
+            self.profiles.pack(before=pestanas,fill="x",pady=(0,4))
+            self.backups = panel(pestanas, self)
+            pestanas.add(self.backups, text="Transferir respaldos")
+            ttk.Style(self).configure("TNotebook.Tab", padding=(9, 9))
         pestanas.enable_traversal()
 
         monitor = ttk.Frame(cuerpo)
@@ -724,6 +728,19 @@ class DeployWizard(tk.Tk):
             variable.trace_add("write", self._show_destination)
         self._show_destination()
         self._build_actions()
+        if self.backups is not None:
+            pestanas.bind("<<NotebookTabChanged>>", self._change_tab)
+            self.backups.vars["qa_host"].trace_add("write", self._show_destination)
+
+    def _change_tab(self, event):
+        active = self.tabs.select() == str(self.backups)
+        if active:
+            self.profiles.pack_forget()
+        else:
+            self.profiles.pack(before=self.tabs,fill="x",pady=(0,4))
+        self.deploy_actions.grid_remove() if active else self.deploy_actions.grid()
+        self.backups.actions.grid() if active else self.backups.actions.grid_remove()
+        self._show_destination()
 
     def _build_header(self):
         c = COLORES
@@ -748,6 +765,9 @@ class DeployWizard(tk.Tk):
         self.destino_etiqueta.pack(anchor="e", pady=(3, 0))
 
     def _show_destination(self, *_args):
+        if self.backups is not None and self.tabs.select() == str(self.backups):
+            self.destino_etiqueta.configure(text=self.backups.vars["qa_host"].get() or "Pendiente de configurar")
+            return
         servidor = self.form.host.get().strip()
         usuario = self.form.user.get().strip()
         destino = f"{usuario}@{servidor}" if usuario and servidor else "Pendiente de configurar"
@@ -756,6 +776,7 @@ class DeployWizard(tk.Tk):
     def _build_actions(self):
         ttk.Separator(self).grid(row=2, column=0, sticky="ew")
         acciones = ttk.Frame(self, style="Panel.TFrame", padding=(22, 12))
+        self.deploy_actions = acciones
         acciones.grid(row=3, column=0, sticky="ew")
         ttk.Label(
             acciones, text="La vista previa no modifica la estación.", style="Hint.TLabel",
