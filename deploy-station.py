@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Generic SSH tunnel and project transfer wizard."""
 
+import hashlib
+import ipaddress
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import json
 import os
 import queue
 import re
@@ -17,6 +21,7 @@ import posixpath
 import tkinter as tk
 import webbrowser
 from pathlib import Path
+from collections import deque
 from tkinter import filedialog, font, messagebox, simpledialog, ttk
 
 
@@ -656,6 +661,527 @@ def askpass_main():
     return 0
 
 
+CONFIG = Path.home() / ".config/deploy-station/backup-profiles.json"
+FIELDS = ["profile"] + [f"{side}_{field}" for side in ("prod", "qa")
+                        for field in ("host", "user", "port", "dir")]
+
+class Profiles(ttk.Frame):
+    def __init__(self, parent, fields, path, changed=lambda: None, locked=lambda: False):
+        super().__init__(parent)
+        self.fields, self.path = fields, path
+        self.changed, self.locked = changed, locked
+        self.defaults = self.snapshot()
+        self.items = {}
+        self.current = ""
+        style = ttk.Style(self)
+        style.map("Profile.TCombobox",
+                  foreground=[("readonly", "#172b47")],
+                  fieldbackground=[("readonly", "#f7f9fc")],
+                  selectforeground=[("readonly", "#172b47")],
+                  selectbackground=[("readonly", "#f7f9fc")])
+        self.combo = ttk.Combobox(self, state="readonly", width=1, style="Profile.TCombobox")
+        self.combo.pack(side="left", fill="x", expand=True)
+        self.combo.bind("<<ComboboxSelected>>", lambda _: self.select(self.combo.get()))
+        for text, action in (("Nuevo", lambda: self.select("")), ("Guardar", self.save),
+                             ("Eliminar", self.delete)):
+            ttk.Button(self, text=text, width=0, command=action).pack(side="left", padx=(4,0))
+        try:
+            data = self.read()
+        except (OSError, ValueError) as exc:
+            messagebox.showerror("Perfiles", str(exc), parent=self)
+            data = {}
+        self.items = data
+        self.apply(next(iter(data), "") if len(data)==1 else "")
+
+    def snapshot(self):
+        return {k:v.get() for k,v in self.fields.items() if k != "profile"}
+
+    def read(self):
+        if not self.path.exists():
+            return {}
+        data = json.loads(self.path.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("profile"), str):
+            data = {data["profile"].strip() or "Perfil importado": data}
+        if not isinstance(data, dict) or not all(
+            isinstance(v, dict) and k.strip() and all(isinstance(x,str) for x in v.values())
+            for k,v in data.items()
+        ):
+            raise ValueError(f"Formato de perfiles inválido en {self.path}")
+        return {name:{k:v[k] for k in self.defaults if k in v} for name,v in data.items()}
+
+    def apply(self, name):
+        self.current = name
+        self.combo.configure(values=sorted(self.items, key=str.casefold))
+        self.combo.set(name or "Sin perfil")
+        for k,value in self.defaults.items():
+            self.fields[k].set(self.items.get(name, {}).get(k,value))
+        self.changed()
+        self.baseline = self.snapshot()
+
+    def select(self, name):
+        self.combo.set(self.current or "Sin perfil")
+        if self.locked():
+            return messagebox.showinfo("Perfiles","Espera a que termine la operación.",parent=self)
+        if self.snapshot()!=self.baseline and not messagebox.askyesno(
+                "Perfiles","¿Descartar los cambios sin guardar?", parent=self):
+            return
+        self.apply(name)
+
+    def commit(self, items, name):
+        try:
+            self.path.parent.mkdir(parents=True,exist_ok=True)
+            if self.read()!=self.items:
+                raise ValueError("Otro proceso cambió los perfiles. Vuelve a abrir la herramienta.")
+            with tempfile.NamedTemporaryFile("w",dir=self.path.parent,delete=False,encoding="utf-8") as f:
+                json.dump(items,f,ensure_ascii=False,indent=2)
+            Path(f.name).replace(self.path)
+        except (ValueError,OSError) as exc:
+            return messagebox.showerror("Perfiles",str(exc),parent=self)
+        self.items = items
+        self.apply(name)
+
+    def save(self):
+        name = (simpledialog.askstring("Guardar perfil","Nombre del perfil",initialvalue=self.current,parent=self) or "").strip()
+        if not name:
+            return
+        if name != self.current and name in self.items and not messagebox.askyesno(
+                "Perfiles",f"¿Reemplazar el perfil «{name}»?",parent=self):
+            return
+        self.commit({**self.items,name:self.snapshot()},name)
+
+    def delete(self):
+        if self.current and not self.locked() and messagebox.askyesno(
+                "Perfiles",f"¿Eliminar «{self.current}» y descartar sus cambios?",parent=self):
+            self.commit({k:v for k,v in self.items.items() if k!=self.current},"")
+
+
+class BackupOperations:
+    def route(self, values, side):
+        host, port, user = (values[side+"_"+k] for k in ("host","port","user"))
+        label = "Origen" if side=="prod" else "Destino"
+        base = ["ssh","-o","ServerAliveInterval=15"]
+        address = values[side+"_lan"]
+        if values[side+"_prefer"] == "1" and address:
+            ip, _, local_port = address.partition(":")
+            local_port = local_port or "22"
+            addr = ipaddress.IPv4Address(ip)
+            if not any(addr in ipaddress.ip_network(net) for net in
+                       ("10.0.0.0/8","172.16.0.0/12","192.168.0.0/16")) or not (
+                       re.fullmatch("[0-9]{1,5}",local_port) and 1<=int(local_port)<=65535):
+                raise ValueError(f"{label} · Revisa la IPv4 privada y el puerto LAN.")
+            alias = host if int(port)==22 else f"[{host}]:{int(port)}"
+            lan = base + ["-o","HostKeyAlias="+alias,"-o","StrictHostKeyChecking=yes",
+                          "-o","UpdateHostKeys=no","-o","BatchMode=yes","-o","ConnectTimeout=3",
+                          "-o","ControlPath=none","-o","ProxyCommand=none",
+                          "-p",local_port,user+"@"+ip]
+            try:
+                probe = subprocess.run(lan+["true"],capture_output=True,timeout=6)
+                if probe.returncode==0:
+                    self.after(0,self.write,f"{label} · LAN verificada · {ip}:{local_port}")
+                    return lan
+            except subprocess.TimeoutExpired:
+                pass
+            self.after(0,self.write,f"{label} · No se pudo validar la conexión LAN. Usando el servidor configurado.")
+        self.after(0,self.write,f"{label} · SSH · {host}:{port}")
+        return base + ["-p",port,user+"@"+host]
+
+    def run(self, mode):
+        values = {k:v.get().strip() for k,v in self.vars.items()}
+        pipeline = mode == "qa" and self.keep_local.get()
+        if values["workers"] not in ("1","2","4","8") or values["block"] not in ("16","32","64","128"):
+            return self.write("ERROR · Selecciona sesiones y tamaño de bloque válidos.")
+        sides = {"upload": ("qa",), "download": ("prod",), "qa": ("prod","qa")}
+        for side in sides[mode]:
+            role = "origen" if side=="prod" else "destino"
+            if not (re.fullmatch(r"[\w.][\w.-]*",values[side+"_host"])
+                    and re.fullmatch(r"[\w.][\w.-]*",values[side+"_user"])
+                    and values[side+"_dir"]):
+                return self.write(f"ERROR · Revisa servidor, usuario y carpeta de {role}.")
+            port = values[side+"_port"]
+            if not re.fullmatch("[0-9]{1,5}",port) or not 1<=int(port)<=65535:
+                return self.write(f"ERROR · Indica un puerto válido de {role}.")
+        local = None
+        if mode == "upload":
+            selected = filedialog.askopenfilename(parent=self, title="Subir ZIP al servidor",
+                                                  filetypes=[("Archivo ZIP", "*.zip *.ZIP")])
+            if not selected:
+                return
+            local = Path(selected)
+            if not local.is_file() or local.suffix.lower() != ".zip":
+                return self.write("ERROR · Selecciona un archivo ZIP local.")
+            if not messagebox.askyesno("Confirmar subida",
+                    f"Subir {local.name} a {values['qa_host']}\n{values['qa_dir']}\n\n"
+                    "Si existe un archivo con el mismo nombre, se reemplazará tras verificar SHA-256.",
+                    parent=self):
+                return
+        self.write("Consultando el ZIP local…" if local else "Consultando el último ZIP en origen…")
+
+        routes = {}
+        def ssh(side, command):
+            return routes[side]+[command]
+
+        def folder(side):
+            path = values[side+"_dir"]
+            return '"$HOME"/'+shlex.quote(path[2:]) if path.startswith("~/") else shlex.quote(path)
+
+        def work():
+            for side in sides[mode]:
+                routes[side] = self.route(values,side)
+            def source(script):
+                if local:
+                    return ["bash", "-c", script]
+                return ssh("prod", "cd -- " + folder("prod") + " && " + script)
+
+            if local:
+                name, total = local.name, local.stat().st_size
+            else:
+                cmd = r"find . -maxdepth 1 -type f -name 'backup_full_*.zip' -printf '%T@ %s %f\n' | sort -nr | head -n1 | cut -d' ' -f2-"
+                result = subprocess.run(source(cmd),capture_output=True,text=True)
+                size, _, name = result.stdout.rstrip("\n").partition(" ")
+                if result.returncode or not size.isdigit() or not name.startswith("backup_full_") or "/" in name or "\n" in name:
+                    raise OSError(result.stderr.strip() or "No se encontró un ZIP.")
+                total = int(size)
+            if not total:
+                raise OSError("El ZIP está vacío.")
+            self.after(0,self.write,f"Encontrado: {name} ({total:,} bytes)")
+            workers = int(values["workers"])
+            block = int(values["block"]) * 1024**2
+            count = (total + block - 1) // block
+            filename = shlex.quote(name)
+            input_file = shlex.quote(str(local)) if local else filename
+            self.after(0,self.write,"Calculando SHA-256 en origen para identificar la copia…")
+
+            def check(args):
+                r = subprocess.run(args,capture_output=True,text=True)
+                if r.returncode:
+                    raise OSError(r.stderr.strip() or "No se pudo verificar el respaldo.")
+                return r.stdout.strip()
+
+            digest = check(source("sha256sum < "+input_file)).split(" ")[0]
+            if not re.fullmatch("[a-f0-9]{64}",digest):
+                raise OSError("SHA-256 de origen inválido.")
+            if mode=="download":
+                target = Path.home()/"Downloads"
+                target.mkdir(exist_ok=True)
+                directory = shlex.quote(str(target))
+            else:
+                directory = folder("qa")
+
+            def destination(script):
+                cmd = f"set -e; umask 077; cd -- {directory}; " + script
+                return ["bash","-c",cmd] if mode=="download" else ssh("qa",cmd)
+
+            # Blocks go directly to their final offsets. Only completed ranges get markers.
+            key = hashlib.sha256(name.encode()).hexdigest()[:16]
+            cache = f".backup-{key}-{digest}-{block}"
+            partial = cache+"/data"
+            markers = check(destination(
+                f'mkdir -p {cache}; test ! -L {cache}; test ! -L {partial}; '
+                f'if test ! -f {partial}; then rm -f {cache}/ok.*; touch {partial}; fi; '
+                f"find {cache} -type f -name 'ok.*' -printf '%f\\n'"))
+            done = {int(x[3:]) for x in markers.splitlines() if re.fullmatch(r"ok\.\d+",x) and int(x[3:])<count}
+            def length(i):
+                return min(block,total-i*block)
+            pending = deque(i for i in range(count) if i not in done)
+            self.resumed = sum(length(i) for i in done)
+            self.sent = self.resumed
+            self.completed = len(done)
+            self.count = count
+            self.lanes = [0]*min(workers,len(pending))
+            self.downloaded = 0
+            self.pipeline = pipeline
+            self.after(0,self.write,f"{len(done)} de {count} bloques recuperados. Sesiones activas: {len(self.lanes)}.")
+            self.after(0,self.begin_meter,total)
+            lock = threading.Lock()
+            stop = threading.Event()
+
+            def worker(lane, single=None):
+                while not stop.is_set():
+                    with lock:
+                        if single is not None:
+                            i = single
+                        elif not pending:
+                            return
+                        else:
+                            i = pending.popleft()
+                    size = length(i)
+                    options = f"bs=1M iflag=skip_bytes,count_bytes skip={i*block} count={size} status=none"
+                    if pipeline:
+                        read = ["dd", "if="+str(staging), *options.split()]
+                    else:
+                        read = source(f"dd if={input_file} "+options)
+                    write = destination(f"dd of={partial} bs=1M oflag=seek_bytes seek={i*block} conv=notrunc status=none")
+                    for attempt in range(3):
+                        copied = 0
+                        try:
+                            with tempfile.TemporaryFile() as err, subprocess.Popen(
+                                    write,stdin=subprocess.PIPE,stderr=err) as dst:
+                                with dst.stdin, subprocess.Popen(read,stdout=subprocess.PIPE,stderr=err) as src:
+                                    with src.stdout:
+                                        while chunk := src.stdout.read1(256*1024):
+                                            if copied+len(chunk)>size:
+                                                raise OSError("Bloque demasiado grande.")
+                                            dst.stdin.write(chunk)
+                                            copied += len(chunk)
+                                            with lock:
+                                                self.sent += len(chunk)
+                                                self.lanes[lane] += len(chunk)
+                                if dst.wait() or src.returncode or copied!=size:
+                                    err.seek(0)
+                                    raise OSError(err.read().decode(errors="replace") or "Bloque incompleto.")
+                            check(destination(f"touch {cache}/ok.{i}"))
+                            with lock:
+                                self.completed += 1
+                            break
+                        except OSError as exc:
+                            with lock:
+                                self.sent -= copied
+                            if attempt==2:
+                                stop.set()
+                                raise
+                            self.after(0,self.write,f"Reintentando bloque {i+1} · {exc}")
+                            if stop.wait(attempt+1):
+                                return
+                    if single is not None:
+                        return
+
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                if pipeline:
+                    downloads = Path.home()/"Downloads"
+                    downloads.mkdir(exist_ok=True)
+                    final = downloads/name
+                    scratch = downloads/cache
+                    scratch.mkdir(mode=0o700,exist_ok=True)
+                    staging = scratch/"data"
+                    if scratch.is_symlink() or staging.is_symlink():
+                        raise OSError("Ruta temporal no válida.")
+                    if final.exists():
+                        if final.is_symlink() or check(["sha256sum",str(final)]).split()[0]!=digest:
+                            raise OSError(f"Ya existe otro archivo en {final}. Muévelo antes de continuar.")
+                        staging = final
+                    elif not staging.exists():
+                        for marker in scratch.glob("ok.[0-9]*"):
+                            marker.unlink()
+                        staging.touch(mode=0o600,exist_ok=False)
+
+                    def download(i):
+                        marker = scratch/f"ok.{i}"
+                        size = length(i)
+                        if staging == final or marker.is_file():
+                            with lock:
+                                self.downloaded += size
+                            return i
+                        args = source(f"dd if={input_file} bs=1M iflag=skip_bytes,count_bytes skip={i*block} count={size} status=none")
+                        for attempt in range(3):
+                            copied = 0
+                            try:
+                                with staging.open("r+b") as out, tempfile.TemporaryFile() as err, subprocess.Popen(
+                                        args,stdout=subprocess.PIPE,stderr=err) as proc:
+                                    out.seek(i*block)
+                                    with proc.stdout:
+                                        while chunk := proc.stdout.read1(256*1024):
+                                            if copied+len(chunk)>size:
+                                                raise OSError("Bloque de origen demasiado grande.")
+                                            out.write(chunk)
+                                            copied += len(chunk)
+                                            with lock:
+                                                self.downloaded += len(chunk)
+                                    if proc.wait() or copied!=size:
+                                        err.seek(0)
+                                        raise OSError(err.read().decode(errors="replace") or "Descarga incompleta.")
+                                marker.touch()
+                                return i
+                            except OSError:
+                                with lock:
+                                    self.downloaded -= copied
+                                if attempt==2:
+                                    raise
+                                time.sleep(attempt+1)
+
+                    lanes = queue.Queue()
+                    for lane in range(len(self.lanes)):
+                        lanes.put(lane)
+
+                    def upload(i):
+                        lane = lanes.get()
+                        try:
+                            worker(lane,i)
+                        finally:
+                            lanes.put(lane)
+
+                    jobs = []
+                    with ThreadPoolExecutor(max_workers=workers) as readers:
+                        reads = [readers.submit(download,i) for i in range(count)]
+                        try:
+                            for future in as_completed(reads):
+                                i = future.result()
+                                if i not in done and not stop.is_set():
+                                    jobs.append(pool.submit(upload,i))
+                        except Exception:
+                            for future in reads:
+                                future.cancel()
+                            raise
+                    if staging != final:
+                        if check(["sha256sum",str(staging)]).split()[0]!=digest:
+                            for i in range(count):
+                                (scratch/f"ok.{i}").unlink(missing_ok=True)
+                            raise OSError("SHA-256 local incorrecto. Se repetirán los bloques.")
+                        # Keep a stable path for readers while publishing the verified ZIP.
+                        os.link(staging,final)
+                    self.after(0,self.write,f"ZIP local verificado y disponible en {final}")
+                else:
+                    jobs = [pool.submit(worker,i) for i in range(len(self.lanes))]
+                for job in jobs:
+                    job.result()
+            if pipeline and (scratch/"data").exists() and (scratch/"data").samefile(final):
+                (scratch/"data").unlink()
+                for i in range(count):
+                    (scratch/f"ok.{i}").unlink(missing_ok=True)
+                scratch.rmdir()
+            self.after(0,self.write,"Verificando SHA-256 en destino…")
+            check(destination(f"""actual=$(sha256sum < {partial})
+if [ "${{actual%% *}}" != "{digest}" ]; then
+  rm -f {cache}/ok.*
+  echo 'SHA-256 incorrecto. Se repetirán los bloques en el próximo intento.' >&2
+  exit 1
+fi
+mv -fT -- {partial} {filename}
+rm -f {cache}/ok.*
+rmdir {cache}"""))
+            self.after(0,self.write,"SHA-256 verificado · "+digest)
+            self.after(0,self.write,"COMPLETADO")
+
+        def execute():
+            try:
+                work()
+            except Exception as exc:
+                self.after(0,self.write,"ERROR: "+str(exc))
+        threading.Thread(target=execute,daemon=True).start()
+
+
+class BackupPanel(BackupOperations, ttk.Frame):
+    def begin_meter(self, total):
+        self.total = total
+        self.started = time.monotonic()
+        self.samples = deque([(self.started, 0, tuple(self.lanes))])
+        self.tick()
+
+    def tick(self):
+        now = time.monotonic()
+        sent = self.sent
+        self.samples.append((now,sum(self.lanes),tuple(self.lanes)))
+        while len(self.samples)>2 and self.samples[1][0] < now-8:
+            self.samples.popleft()
+        start, initial, prior = self.samples[0]
+        interval = max(now-start,0.001)
+        rate = (sum(self.lanes)-initial)/interval
+        remaining = (self.total-sent)/rate if rate else None
+        def duration(seconds):
+            minutes, seconds = divmod(int(seconds),60)
+            return f"{minutes//60:02}:{minutes%60:02}:{seconds:02}"
+        eta = "Calculando…" if remaining is None else duration(remaining)
+        if sent == self.total:
+            eta = "Finalizando…"
+        elif not rate and now-self.started >= 8:
+            eta = "Sin avance"
+        progress = self.wizard.progreso
+        progress.actualizar(min(99.9,int(sent*1000/self.total)/10),
+                            f"{sent/1e6:,.2f} de {self.total/1e6:,.2f} MB")
+        self.stats.configure(text=f"{rate/1e6:.2f} MB/s     Restante  {eta}     Transcurrido  {duration(now-self.started)}")
+        lanes = "   ".join(f"S{i+1}  {(v-prior[i])/interval/1e6:.2f}" for i,v in enumerate(self.lanes))
+        self.stats.configure(text=self.stats["text"]+f"\nBloques {self.completed}/{self.count}    MB/s   "+lanes)
+        if self.pipeline:
+            self.stats.configure(text=f"Descarga local  {100*self.downloaded/self.total:.1f} %     Subida  {100*sent/self.total:.1f} %\n"+self.stats["text"])
+        self.stats.grid()
+        self.timer = self.after(500,self.tick)
+
+    def __init__(self, parent, wizard):
+        super().__init__(parent, style="Panel.TFrame", padding=(16, 4))
+        self.wizard = wizard
+        self.timer = None
+        self.vars = {key: tk.StringVar(self) for key in FIELDS}
+        self.vars.update(workers=tk.StringVar(self,"4"),block=tk.StringVar(self,"64"))
+        for side in ("prod","qa"):
+            self.vars[side+"_prefer"] = tk.StringVar(self,"0")
+            self.vars[side+"_lan"] = tk.StringVar(self)
+        self.columnconfigure(0, weight=1)
+        self.columnconfigure(1, minsize=90)
+        ttk.Label(self, text="Perfil de conexión", style="Field.TLabel").grid(row=0, sticky="w")
+        self.keep_local = tk.BooleanVar(self,False)
+        ttk.Checkbutton(self,text="Conservar ZIP en Downloads",variable=self.keep_local).grid(row=0,columnspan=2,sticky="e")
+        self.profiles = Profiles(self,self.vars,CONFIG,locked=lambda:wizard.busy)
+        self.profiles.grid(row=1,columnspan=2,sticky="ew")
+        for row, key, title in ((2,"prod","Origen"), (7,"qa","Destino remoto")):
+            ttk.Separator(self).grid(row=row, columnspan=2, sticky="ew", pady=5)
+            ttk.Label(self, text=title, style="Section.TLabel").grid(row=row+1, columnspan=2, sticky="w")
+            lan = ttk.Frame(self,style="Panel.TFrame")
+            lan.grid(row=row+1,columnspan=2,sticky="e")
+            ttk.Checkbutton(lan,text="Preferir LAN",variable=self.vars[key+"_prefer"]).pack(side="left")
+            ttk.Button(lan,text="IP y puerto…",width=0,style="Lan.TButton",
+                       command=lambda side=key:self.edit_lan(side)).pack(side="left",padx=(4,0))
+            for offset, field, caption in ((2,"host","Servidor"),(3,"user","Usuario"),(4,"dir","Carpeta")):
+                line = ttk.Frame(self, style="Panel.TFrame")
+                line.grid(row=row+offset, columnspan=2, sticky="ew", pady=(2,0))
+                ttk.Label(line, text=caption, width=9, style="Field.TLabel").pack(side="left")
+                if field == "user":
+                    ttk.Entry(line, width=6, textvariable=self.vars[key+"_port"]).pack(side="right")
+                    ttk.Label(line, text="Puerto", style="Field.TLabel").pack(side="right", padx=8)
+                ttk.Entry(line, width=1, textvariable=self.vars[key+"_"+field]).pack(fill="x", expand=True)
+        ttk.Style(self).configure("Lan.TButton",padding=(4,1))
+        self.actions = ttk.Frame(wizard, style="Panel.TFrame", padding=(22,12))
+        self.actions.grid(row=3, column=0, sticky="ew")
+        self.actions.grid_remove()
+        for key,label,options in (("workers","Sesiones",("1","2","4","8")),("block","MiB por bloque",("16","32","64","128"))):
+            if self.vars[key].get() not in options:
+                self.vars[key].set(options[2])
+            ttk.Label(self.actions,text=label,style="Hint.TLabel").pack(side="left",padx=5)
+            ttk.Combobox(self.actions,state="readonly",width=4,values=options,textvariable=self.vars[key]).pack(side="left")
+        ttk.Button(self.actions, text="Subir ZIP…", style="Primary.TButton", command=lambda:self.run("upload")).pack(side="right")
+        ttk.Button(self.actions, text="Entre servidores", command=lambda:self.run("qa")).pack(side="right",padx=(0,6))
+        ttk.Button(self.actions, text="Descargar",
+                   command=lambda:self.run("download")).pack(side="right", padx=8)
+
+    def edit_lan(self, side):
+        var = self.vars[side+"_lan"]
+        value = simpledialog.askstring("Conexión LAN","IPv4 privada y puerto SSH (IP:puerto)",
+                                       initialvalue=var.get(),parent=self)
+        if value is not None:
+            var.set(value.strip())
+            self.vars[side+"_prefer"].set("1" if value.strip() else "0")
+
+    def run(self, mode):
+        if self.wizard.busy:
+            self.wizard._log("Hay una operación en curso.")
+            return
+        for side in (("prod","qa") if mode=="qa" else ("qa",) if mode=="upload" else ("prod",)):
+            if self.vars[side+"_prefer"].get()=="1" and not self.vars[side+"_lan"].get():
+                self.edit_lan(side)
+                if not self.vars[side+"_lan"].get():
+                    return
+        super().run(mode)
+
+    def write(self, message):
+        w = self.wizard
+        w._log(message)
+        if message.startswith("Consultando"):
+            self.sent = 0
+            self.stats.grid_remove()
+            w.busy = True
+            w.progreso.set_estado("Buscando", "Último respaldo", "activo", 0)
+        elif message.startswith("Encontrado"):
+            w.progreso.set_estado("Transfiriendo", "Copia del ZIP en curso", "activo")
+        elif message.startswith(("ERROR", "COMPLETADO")):
+            if self.timer is not None:
+                self.after_cancel(self.timer)
+                self.timer = None
+                elapsed = time.monotonic()-self.started
+                self.stats.configure(text=f"{self.sent/1e6:,.2f} MB     Promedio  {sum(self.lanes)/1e6/max(elapsed,0.001):.2f} MB/s     Duración  {elapsed:.0f} s")
+            w.busy = False
+            ok = message == "COMPLETADO"
+            w.progreso.set_estado("Completado" if ok else "Error", "Consulta la actividad",
+                                  "correcto" if ok else "error", 100 if ok else 0)
+
+
 class DeployWizard(tk.Tk):
     def __init__(self):
         super().__init__()
@@ -697,29 +1223,27 @@ class DeployWizard(tk.Tk):
         self.tunnel = TunnelPanel(pestanas, self._start_tunnel, self._stop_tunnel, self._open_tunnel_page)
         pestanas.add(self.form, text="Despliegue")
         pestanas.add(self.tunnel, text="Túnel SSH")
-        import runpy
-        client = Path(__file__).resolve().with_name("backup_client.py")
         self.tabs = pestanas
-        self.backups = None
-        if client.is_file():
-            module = runpy.run_path(str(client))
-            panel = module["BackupPanel"]
-            fields = {k:getattr(self.form,k) for k in (
-                "connection_mode","host","user","remote_dir","target_key",
-                "agent_host","agent_port","agent_user","agent_key")}
-            fields.update(tunnel_host=self.tunnel.host, tunnel_ports=self.tunnel.ports)
-            self.profiles = module["Profiles"](
-                marco_config, fields, module["CONFIG"].with_name("ssh-profiles.json"),
-                self.form._mode_changed, lambda: self.busy or self.tunnel_process is not None)
-            self.profiles.pack(before=pestanas,fill="x",pady=(0,4))
-            self.backups = panel(pestanas, self)
-            pestanas.add(self.backups, text="Transferir respaldos")
-            ttk.Style(self).configure("TNotebook.Tab", padding=(9, 9))
+        fields = {k:getattr(self.form,k) for k in (
+            "connection_mode","host","user","remote_dir","target_key",
+            "agent_host","agent_port","agent_user","agent_key")}
+        fields.update(tunnel_host=self.tunnel.host, tunnel_ports=self.tunnel.ports)
+        self.profiles = Profiles(
+            marco_config, fields, CONFIG.with_name("ssh-profiles.json"),
+            self.form._mode_changed, lambda: self.busy or self.tunnel_process is not None)
+        self.profiles.pack(before=pestanas,fill="x",pady=(0,4))
+        self.backups = BackupPanel(pestanas, self)
+        pestanas.add(self.backups, text="Transferir respaldos")
+        ttk.Style(self).configure("TNotebook.Tab", padding=(9, 9))
         pestanas.enable_traversal()
 
         monitor = ttk.Frame(cuerpo)
         monitor.grid(row=0, column=1, sticky="nsew")
         self.progreso = DeploymentProgress(monitor)
+        self.backups.stats = ttk.Label(self.progreso.detalle.master,style="Hint.TLabel",wraplength=270)
+        self.progreso.bind("<Configure>", lambda e: self.backups.stats.configure(wraplength=max(200,e.width-40)))
+        self.backups.stats.grid(row=3,column=0,columnspan=3,sticky="w",pady=(6,0))
+        self.backups.stats.grid_remove()
         self.progreso.pack(fill="x", pady=(0, 14))
         self.actividad = ActivityPanel(monitor, fuente_fija)
         self.actividad.pack(fill="both", expand=True)
@@ -728,9 +1252,8 @@ class DeployWizard(tk.Tk):
             variable.trace_add("write", self._show_destination)
         self._show_destination()
         self._build_actions()
-        if self.backups is not None:
-            pestanas.bind("<<NotebookTabChanged>>", self._change_tab)
-            self.backups.vars["qa_host"].trace_add("write", self._show_destination)
+        pestanas.bind("<<NotebookTabChanged>>", self._change_tab)
+        self.backups.vars["qa_host"].trace_add("write", self._show_destination)
 
     def _change_tab(self, event):
         active = self.tabs.select() == str(self.backups)
